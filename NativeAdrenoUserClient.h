@@ -46,6 +46,7 @@ class NativeAdrenoUserClient final {
     bool grow();
     void releaseEntries();
     uint32_t stats_slot_=4;   /* the board log's client row (4: the shared overflow row) */
+    NativeAdrenoPacing *pacing_=nullptr;
     NativeAdrenoHandleIndex index_;   /* live handle -> its entries_ index */
     size_t free_hint_=0,live_=0;   /* no free entry below free_hint_; live_ entries are used */
     /* Queues as msm's submitqueues: as many as the client creates (queue 0 from open), grown on demand. */
@@ -98,6 +99,7 @@ public:
     IOReturn setScope(uint64_t queue_base,uint64_t window_start,uint64_t window_bytes);
     /* The board log's per-client row this client counts in (0..3; 4 the shared row). */
     void setStatsSlot(uint32_t slot) {stats_slot_=slot<4?slot:4;}
+    void setPacing(NativeAdrenoPacing *pacing) {pacing_=pacing;}
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */

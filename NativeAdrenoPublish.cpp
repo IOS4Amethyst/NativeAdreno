@@ -94,6 +94,7 @@ volatile uint32_t native_adreno_open_log_count;
  * closes, the board log row of its live connection (4 the shared row, 0xff none), the highest GPU address its mappings reached (MiB) and its
  * last refusal (NativeAdrenoClientRecord in NativeAdrenoDiag.h). */
 struct NativeAdrenoClientRecord native_adreno_client_log[8];
+struct NativeAdrenoPacing native_adreno_pacing[8];
 /* The last text line (the plugin's failure reason) each process other than the render server streamed: process name and a 64-byte line. */
 struct NativeAdrenoClientText native_adreno_client_text[8];
 /* Why the latest mount of a connection failed: [0] 1 no address space, 2 the core's open, 3 the window scope; [1] its IOReturn; [2] the queue base; [3] failures so far. */
@@ -167,6 +168,8 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
 static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
+    unsigned retryHung=1;
+    PE_parse_boot_argn("gpu-replay",&retryHung,sizeof retryHung);
     for(;;) {
         IOSleep(500);
         IOLockLock(g.lock);
@@ -175,12 +178,13 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
             if(g.restart) {
                 uint32_t fault[4]={};
-                if(g.context && !g.context->endFault(fault) && fault[0]) {
+                const bool contextFault=g.context && !g.context->endFault(fault) && fault[0];
+                if(contextFault) {
                     native_adreno_recovery_fault[0]=native_adreno_recovery_fault[0]+1;
                     for(unsigned i=0;i<4;++i)native_adreno_recovery_fault[1+i]=fault[i];
                 }
                 NativeAdrenoRecovery result{};
-                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);
+                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result,contextFault?fault:nullptr,retryHung!=0);
                 native_adreno_recovery[3]=result.fence;native_adreno_recovery[4]=uint32_t(status?status:result.status);
                 native_adreno_recovery[5]=native_adreno_recovery[5]+result.replayed;
                 if(result.guilty)native_adreno_recovery[6]=native_adreno_recovery[6]+1;
@@ -320,7 +324,11 @@ bool AGXDeviceUserClient::mount(bool kernel)
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;live_=true;ok=true;
             if(kernel)g.kernel_client=true;
             ++g.opened;
-            if(NativeAdrenoClientRecord *record=clientRecord(name_))record->slot=row;
+            if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
+                record->slot=row;
+                NativeAdrenoSubmitPacingRows(native_adreno_pacing);
+                core_->setPacing(&native_adreno_pacing[record-native_adreno_client_log]);
+            }
         } else {
             native_adreno_mount_fail[0]=3;native_adreno_mount_fail[1]=uint32_t(scoped);native_adreno_mount_fail[2]=uint32_t(base>>32);native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
             core->releaseAll(&g.clock,0);
