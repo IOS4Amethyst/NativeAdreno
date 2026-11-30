@@ -51,6 +51,7 @@ class NativeAdrenoMemory final {
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
     bool prepared_=false,quarantined_=false,write_combined_=false,system_=false,borrowed_=false,owned_=false,pooled_=false;
+    bool sharedContext_=false;
     unsigned pool_chunk_=0;
     size_t pool_offset_=0;
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
@@ -127,6 +128,8 @@ public:
     IOReturn holdForDevice();
     IOReturn retireAfterQuiescence();
     void quarantine() {quarantined_=true;}
+    void declareSharedContext() {sharedContext_=true;}
+    void quarantineProcessMapping() {if(!sharedContext_)quarantine();}
     /* Requires real CPU/device exclusion and retained ownership. Before GPU
      * writes, clean+invalidate; after genuine completion, invalidate only.
      * CPU must not dirty these pages while the device owns access. */

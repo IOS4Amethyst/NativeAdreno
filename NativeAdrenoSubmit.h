@@ -33,6 +33,11 @@ struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs,hangs,restarts;
     size_t references_held,references_retired,peak_jobs;
 };
+struct NativeAdrenoPacing;
+/* How long a submission waits under the lock for a mode-1 table switch before it answers kIOReturnBusy (NativeAdrenoSubmit::submit). */
+constexpr uint32_t NativeAdrenoSubmitSwitchWaitUs=50000;
+/* The pacing rows a job's pacing pointer may point into (eight), for the slow-job record's row number; unset: rows are not named. */
+void NativeAdrenoSubmitPacingRows(const NativeAdrenoPacing *rows);
 /* Kernel-side execbuf: turns validated indirect buffers into one ring
  * submission and owns a device reference per distinct buffer until the
  * timestamp fence is actually observed. This is not a userspace ABI and not a
@@ -46,6 +51,9 @@ struct NativeAdrenoSubmitStats {
 class NativeAdrenoSubmit final {
     struct Job {
         uint32_t fence=0;
+        NativeAdrenoPacing *pacing=nullptr;
+        uint64_t submitted_us=0;               /* the clock at submission (0: none), for native_adreno_slow_job */
+        uint32_t ib_count=0,ib_dwords=0;       /* the indirect buffers it referenced */
         size_t count=0;
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
         uint64_t queue=0;
@@ -73,7 +81,8 @@ class NativeAdrenoSubmit final {
     NativeAdrenoVm *table_vm_=nullptr;
     void *table_cookie_=nullptr;
     IOReturn (*write_table_)(void *,uint64_t ttbr0)=nullptr;
-    IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *);
+    /* timeout_us bounds mode 1's wait for every earlier job (kIOReturnTimeout when it runs out). */
+    IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *,uint32_t timeout_us=2000000);
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitStats stats_{};
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock);   /* the CP's state for a fence that stopped advancing (native_adreno_stall) */
@@ -84,7 +93,7 @@ class NativeAdrenoSubmit final {
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     Job *find(uint32_t fence);
     Job *free();
-    IOReturn release(Job &);
+    IOReturn release(Job &,bool skipped=false);
     IOReturn poison();
 public:
     NativeAdrenoSubmit()=default;
@@ -102,7 +111,7 @@ public:
     /* The same for the buffers of one process's VM (null: the default VM); with table switching on, the GPU runs the job on that
      * VM's table. The clock is for the CPU switch's wait for the GPU to go idle. */
     IOReturn submit(NativeAdrenoVm *,const NativeAdrenoSubmitBuffer *,size_t,uint64_t queue,uint32_t *fence,
-        const NativeAdrenoRingClock *);
+        const NativeAdrenoRingClock *,NativeAdrenoPacing *pacing=nullptr);
     /* Turns on table switching (mode 1 or 2, see table_mode_); write installs a TTBR0 from the CPU (used by mode 1 and to leave a
      * table that is about to be freed). Only with no job outstanding. */
     IOReturn setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie);
@@ -133,7 +142,7 @@ public:
     /* msm's recover_worker: the job on the hung fence is the guilty one (its VM is marked, NativeAdrenoVm::noteHang), the ring fence
      * moves past it, restart resets the GPU, the guilty job is retired, then every later job is submitted again with its own fence
      * (a job of an unusable VM without its buffers). Callers serialize this with every other method. A failed restart poisons. */
-    IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *);
+    IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *,const uint32_t *contextFault=nullptr,bool retryHung=true);
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoDiag.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
 
@@ -55,6 +56,43 @@ static uint32_t stall_begin_cp_[6];   /* the CP's progress at the stalled fence'
 extern "C" {volatile uint32_t native_adreno_stall_working;}
 /* How long fences stayed pending from their first timed-out wait to their last: [i] under 1 << i ms for i < 7, [7] 64 ms or more. */
 extern "C" {volatile uint32_t native_adreno_fence_pending[8];}
+/* Slow head-of-ring jobs (NativeAdrenoDiag.h). Telemetry only: nothing here changes a wait's result, the stall stages or retirement. */
+extern "C" {
+volatile struct NativeAdrenoSlowJob native_adreno_slow_job[NativeAdrenoSlowJobs];
+volatile uint32_t native_adreno_slow_job_count;
+volatile uint32_t native_adreno_slow_client[NativeAdrenoSlowClients][4];
+}
+/* The head job as it was when its stall began (the job may be released before the stall is closed). */
+static struct {uint64_t submitted_us;uint32_t ibs,ib_dwords;uint8_t client;} stall_job;
+/* The eight pacing rows (NativeAdrenoPublish.cpp owns them and names them here), so a job's row number can be recorded. */
+static const NativeAdrenoPacing *pacing_rows;
+void NativeAdrenoSubmitPacingRows(const NativeAdrenoPacing *rows) {pacing_rows=rows;}
+static uint8_t pacingRow(const NativeAdrenoPacing *pacing)
+{
+    if(!pacing || !pacing_rows)return 0xff;
+    const uintptr_t at=(uintptr_t)pacing,base=(uintptr_t)pacing_rows;
+    if(at<base || at>=base+8*sizeof(NativeAdrenoPacing) || (at-base)%sizeof(NativeAdrenoPacing))return 0xff;
+    return (uint8_t)((at-base)/sizeof(NativeAdrenoPacing));
+}
+/* Called once per closed stall, before the stall state is reset. */
+static void noteSlowJob(uint32_t fence,uint64_t first_us,uint64_t last_us,uint32_t stage,bool nudged)
+{
+    if(!first_us || last_us<first_us)return;   /* no clock, or not one stall's samples */
+    const uint64_t head_ms=(last_us-first_us)/1000;
+    if(head_ms<NativeAdrenoSlowJobMs)return;
+    const uint64_t submit_ms=stall_job.submitted_us && last_us>=stall_job.submitted_us?(last_us-stall_job.submitted_us)/1000:0;
+    const uint32_t row=stall_job.client<8?stall_job.client:8;
+    volatile uint32_t *c=native_adreno_slow_client[row];
+    if(head_ms<64)c[0]=c[0]+1;else c[1]=c[1]+1;
+    if(stall_job.ibs==1)c[2]=c[2]+1;
+    c[3]=c[3]+(uint32_t)(head_ms>UINT32_MAX?UINT32_MAX:head_ms);
+    const uint32_t n=native_adreno_slow_job_count;
+    volatile NativeAdrenoSlowJob &r=native_adreno_slow_job[n%NativeAdrenoSlowJobs];
+    r.fence=fence;r.ib_dwords=stall_job.ib_dwords;
+    r.head_ms=(uint32_t)(head_ms>UINT32_MAX?UINT32_MAX:head_ms);r.submit_ms=(uint32_t)(submit_ms>UINT32_MAX?UINT32_MAX:submit_ms);
+    r.client=stall_job.client;r.ibs=(uint8_t)(stall_job.ibs>255?255:stall_job.ibs);r.stage=(uint8_t)((stage&0x7f)|(nudged?0x80:0));r.reserved=0;
+    native_adreno_slow_job_count=n+1;
+}
 /* What the stall handler tried: [0] attempts, [1] the fence of the last attempt, [2] attempts after which that fence completed, [3] the
  * timed-out waits that fence had seen when it did. */
 /* [4] bus drains, [5] client halt acknowledge, [6] arbiter halt acknowledge, [7] the fence of the last drain, [8] drains after which that fence completed */
@@ -101,12 +139,12 @@ IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(v
 /* Makes vm the table the GPU runs for the next submission. Mode 1: once every earlier job has finished, the CPU writes TTBR0 (the bank
  * caches translations per ASID, so the switch needs no TLB operation). Mode 2: the ring's next prologue carries the switch, which the CP
  * runs after every earlier submission. */
-IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)
+IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint32_t timeout_us)
 {
     if(!table_mode_ || vm==table_vm_)return kIOReturnSuccess;
     if(table_mode_==2) {ring_->useTable(vm->ttbr0());table_vm_=vm;return kIOReturnSuccess;}
     if(!clock)return kIOReturnBadArgument;
-    IOReturn status=waitAll(clock,2000000);
+    IOReturn status=waitAll(clock,timeout_us);
     if(status)return status;
     status=write_table_(table_cookie_,vm->ttbr0());
     if(status)return poison();
@@ -127,16 +165,21 @@ IOReturn NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingC
     if(table_mode_==2)ring_->tableInstalled(vm_->ttbr0());
     table_vm_=vm_;return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoSubmit::release(Job &job)
+IOReturn NativeAdrenoSubmit::release(Job &job,bool skipped)
 {
     IOReturn status=kIOReturnSuccess;
     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
-    for(size_t i=0;i<job.count;++i) {
-        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
-        if(retired)status=retired;else ++stats_.references_retired;
+    // A poisoned process VM retains its quarantined mappings and references.
+    // Discard only the scheduler record; the kernel VM still fails closed.
+    if(vm==vm_ || !vm->poisoned()) {
+        for(size_t i=0;i<job.count;++i) {
+            IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
+            if(retired)status=retired;else ++stats_.references_retired;
+        }
+        if(status)return poison();
+        if(vm->acquireImported())return poison();
     }
-    if(status)return poison();
-    if(vm->acquireImported())return poison();
+    if(job.pacing)__atomic_fetch_add(skipped?&job.pacing->skipped:&job.pacing->fence_seen,1,__ATOMIC_RELAXED);
     job={};return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::detach()
@@ -164,7 +207,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     return submit(nullptr,buffers,count,queue,fence,nullptr);
 }
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
-    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock)
+    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,NativeAdrenoPacing *pacing)
 {
     if(!fence)return kIOReturnBadArgument;*fence=0;
     if(!vm)vm=vm_;
@@ -179,6 +222,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     /* Every buffer is validated against the live VM before any reference. */
     uint64_t *handles=scratch_handles_;size_t handle_count=0;
     uint32_t *words=scratch_words_;size_t word_count=0;
+    uint64_t ib_dwords=0;
     static_assert(sizeof(scratch_words_)/sizeof(scratch_words_[0])>=SubmitMaxBuffers*(1+SubmitIbWords),"ring words");
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoSubmitBuffer &buffer=buffers[i];
@@ -196,6 +240,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         words[word_count++]=(uint32_t)buffer.iova;
         words[word_count++]=(uint32_t)(buffer.iova>>32);
         words[word_count++]=(uint32_t)(buffer.bytes/4);
+        ib_dwords+=buffer.bytes/4;
         bool known=false;
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
@@ -283,10 +328,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
-    status=useVm(vm,clock);
+    /* amethyst b59/b60: a mode-1 switch waited up to 2 s here for every other process's job, under the connection lock, which also
+     * held off the 500 ms hangcheck. During a GPU hang SpringBoard's submit ran that wait out, the timeout came back as a failed
+     * submission, and Turnip, which retries only kIOReturnBusy, declared its device lost. The UI then stayed frozen after the restart. A
+     * short wait answers busy instead: nothing has been written, the caller waits for its own work and submits again, and the lock
+     * is free for recovery in between. */
+    status=useVm(vm,clock,NativeAdrenoSubmitSwitchWaitUs);
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
-        return status;
+        return status==kIOReturnTimeout?kIOReturnBusy:status;
     }
     status=ring_->submitFramed(words,word_count,&value);
     if(status) {
@@ -307,6 +357,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->context=ring_->context();job->word_count=word_count;
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
     ++stats_.submissions;
+    job->pacing=pacing;
+    job->submitted_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
+    job->ib_count=(uint32_t)count;job->ib_dwords=(uint32_t)(ib_dwords>UINT32_MAX?UINT32_MAX:ib_dwords);
+    if(pacing)__atomic_fetch_add(&pacing->submitted,1,__ATOMIC_RELAXED);
     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
     *fence=value;
     return kIOReturnSuccess;
@@ -344,6 +398,12 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
             const uint64_t ms=(stall_last_us-stall_began_us)/1000;
             uint32_t bucket=0;while(bucket<7 && ms>=(1ull<<bucket))++bucket;
             native_adreno_fence_pending[bucket]=native_adreno_fence_pending[bucket]+1;
+            noteSlowJob(stall_fence,stall_first_us,stall_last_us,stall_stage,stall_nudged);
+        }
+        {
+            const Job *head=find(next);
+            stall_job.submitted_us=head?head->submitted_us:0;stall_job.ibs=head?head->ib_count:0;
+            stall_job.ib_dwords=head?head->ib_dwords:0;stall_job.client=head?pacingRow(head->pacing):0xff;
         }
         stall_began_us=now;stall_first_us=now;stall_snapshots=0;stall_nudged=false;
         /* The CP moved on: what the stall that just ended took to clear. [9] first-stage recoveries, [10] second, [11] third, [12] timeouts of the longest. */
@@ -529,12 +589,15 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     progress_retries_=0;++stats_.hangs;*hung=true;
     return kIOReturnSuccess;
 }
+// Last pre-reset sample, independent of ordinary wait timeouts.
+extern "C" {volatile uint64_t native_adreno_hang_job[9];}
 IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *clock,
-    NativeAdrenoRecovery *out)
+    NativeAdrenoRecovery *out,const uint32_t *contextFault,bool retryHung)
 {
     if(!out)return kIOReturnBadArgument;*out={};
     if(!attached_)return kIOReturnNotReady;
     if(!restart)return kIOReturnUnsupported;
+    if(vm_->poisoned())return poison();
     const uint32_t last=ring_->lastSubmitted();
     uint32_t fence=0;
     if(ring_->fenceValue(&fence) || fence>last)return poison();
@@ -546,21 +609,40 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     const uint32_t hung=fence<last?fence+1:fence;
     Job *guilty=fence<last?find(hung):nullptr;
     out->fence=hung;
+    // Capture in the hung job's address space before restart rewrites the ring.
+    native_adreno_hang_job[0]=0;
+    for(unsigned i=1;i<9;++i)native_adreno_hang_job[i]=0;
     if(guilty) {
         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
         vm->noteHang(vm!=vm_);out->guilty=vm;
+        native_adreno_hang_job[1]=guilty->queue;
+        native_adreno_hang_job[2]=guilty->context;
+        native_adreno_hang_job[3]=vm->asid();
+        native_adreno_hang_job[4]=guilty->vm_next;
+        if(guilty->word_count>=4) {
+            const uint64_t ib=uint64_t(guilty->words[2])<<32|guilty->words[1];
+            native_adreno_hang_job[5]=ib;
+            native_adreno_hang_job[6]=vm->handleAt(ib);
+        }
+        if(contextFault) {
+            const uint64_t far=uint64_t(contextFault[2])<<32|contextFault[1];
+            native_adreno_hang_job[7]=far;
+            native_adreno_hang_job[8]=vm->handleAt(far);
+        }
     }
+    native_adreno_hang_job[0]=hung;
     /* amethyst b31a: dropping the hung job (msm's recover) lost one of backboardd's frames, and the render server exited right after a
      * restart that otherwise succeeded, taking SpringBoard with it. The A810's hangs are a CP that stopped taking work, not a bad
      * command stream, so the hung job runs again once; the same fence hanging a second time is dropped as before. */
     static uint32_t retried_fence;
-    const bool retry=guilty && hung!=retried_fence;
+    // A captured SMMU fault is not a progress-only stall; don't execute that IB again.
+    const bool retry=retryHung && guilty && !contextFault && hung!=retried_fence;
     retried_fence=retry?hung:0;
     IOReturn status=restart(cookie,ring_,retry?fence:hung);
     out->status=status;
     if(status)return poison();
     poisoned_=false;hang_fence_=hung;progress_retries_=0;
-    if(guilty && !retry) {status=release(*guilty);if(status)return status;}
+    if(guilty && !retry) {status=release(*guilty,true);if(status)return status;}
     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
     if(table_mode_) {
         if(!write_table_ || write_table_(table_cookie_,vm_->ttbr0()))return poison();
@@ -572,7 +654,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     for(uint32_t next=retry?hung:hung+1;next && next<=last;++next) {
         Job *job=find(next);
         NativeAdrenoVm *vm=job && job->vm?job->vm:vm_;
-        const bool run=job && !vm->unusable() && job->word_count;
+        const bool run=job && !vm->poisoned() && !vm->unusable() && job->word_count;
+        if(!run)vm=vm_;  // A placeholder fence must not install the failed process table.
         if(table_mode_==1 && vm!=table_vm_) {
             /* amethyst b31: useVm's waitAll also waits for the jobs not replayed yet, whose fences cannot pass, so the first
              * replayed job of another address space timed out after 2 s and the restart failed every client (SpringBoard crashed,
@@ -588,10 +671,14 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
             status=useVm(vm,clock);
             if(status)return poison();
         }
-        ring_->useContext(job?job->context:0);
+        ring_->useContext(run?job->context:0);
         uint32_t value=0;
         status=ring_->submitFramed(run?job->words:&nop,run?job->word_count:1,&value);
         if(status || value!=next)return poison();
+        if(!run && job && job->pacing) {
+            __atomic_fetch_add(&job->pacing->skipped,1,__ATOMIC_RELAXED);
+            job->pacing=nullptr;  /* Later retirement of the NOP is not an observed client-job fence. */
+        }
         ++out->replayed;
     }
     ++stats_.restarts;

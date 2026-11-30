@@ -23,6 +23,22 @@ struct NativeAdrenoOpenRecord {char name[20]; uint32_t type, macf, res, attach, 
 /* One row per process name that opened the plugin type (first eight names): opens granted, refused (sandbox, cap or no free slot),
  * closes, the slot of its live connection (0xff none), the highest GPU address its mappings reached (MiB) and its last refusal. */
 struct NativeAdrenoClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal;};
+/* ponytail: use the existing eight boot-lifetime name rows (not reusable object-stat slots).
+ * For per-PID or per-frame attribution, use a bounded fence/sequence trace instead. */
+struct NativeAdrenoPacing {uint32_t submitted, fence_seen, skipped;};
+extern struct NativeAdrenoPacing native_adreno_pacing[8];
+/* Slow head-of-ring jobs (telemetry only): a fence still pending 16 ms or more after its first timed-out wait. head_ms runs from the first
+ * to the last timed-out wait of that fence (not reset while the CP is seen working, unlike native_adreno_fence_pending); submit_ms from
+ * its submission to that last wait (queueing included, 0 when no clock). Both are lower bounds. client is the native_adreno_pacing row
+ * (0xff: none, e.g. the kernel's own jobs or a replayed NOP); ibs/ib_dwords are the indirect buffers the job referenced; stage is the
+ * stall stage reached (0 none, 1 translations dropped and write pointer given again, 3 bus drained) | 0x80 when the 5 ms nudge ran. */
+struct NativeAdrenoSlowJob {uint32_t fence, ib_dwords, head_ms, submit_ms; uint8_t client, ibs, stage, reserved;};
+enum {NativeAdrenoSlowJobs=16, NativeAdrenoSlowClients=9, NativeAdrenoSlowJobMs=16};
+/* Newest NativeAdrenoSlowJobs records (index count % NativeAdrenoSlowJobs), and per client row (row 8: no row): [0] 16-64 ms,
+ * [1] 64 ms or more, [2] of those single-IB jobs, [3] head ms summed. */
+extern volatile struct NativeAdrenoSlowJob native_adreno_slow_job[NativeAdrenoSlowJobs];
+extern volatile uint32_t native_adreno_slow_job_count;
+extern volatile uint32_t native_adreno_slow_client[NativeAdrenoSlowClients][4];
 /* The last text line (the plugin's failure reason) each process other than the render server streamed: process name and a 64-byte line. */
 struct NativeAdrenoClientText {char name[20]; char text[64];};
 extern struct NativeAdrenoMetalDiag native_adreno_metal_diag;

@@ -49,8 +49,10 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         if(NativeAdrenoMemory::poolBytes() && native_adreno_wc_enabled && !native_adreno_owned_coherent)
             (void)NativeAdrenoMemory::writeCombinePool();
     }
-    for(unsigned i=0;!status && i<GpuBufferCount;++i)
+    for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         status=buffers_[i].allocate(kBytes[i],report->output_bits,true,kBytes[i]);
+        if(!status)buffers_[i].declareSharedContext();
+    }
     if(!status) {
         step(Prepare);
         const uint64_t aperture=UINT64_C(1)<<input_bits_;

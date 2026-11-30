@@ -8,6 +8,11 @@
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
+extern "C" volatile uint64_t native_adreno_hang_job[9];
+#include "NativeAdrenoDiag.h"
+extern "C" volatile uint32_t native_adreno_unstick[15];
+/* Stand-in for the pacing rows NativeAdrenoPublish.cpp owns (not linked here). */
+static NativeAdrenoPacing pacing_fixture[8];
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
@@ -271,24 +276,203 @@ int main()
         NativeAdrenoRecovery result{};
         const uint32_t refs=p.object.deviceReferences();
         CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess);
-        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && result.guilty==&p.vm && p.vm.faults()==1 && !p.vm.unusable());
+        CHECK(restarted==0 && result.fence==1 && result.replayed==3 && result.guilty==&p.vm && p.vm.hangs()==1 && !p.vm.unusable());
+        CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess);
+        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && p.vm.hangs()==2);
         CHECK(fencemem[1]==1 && p.ring.lastSubmitted()==3 && p.submit.outstanding()==2 && p.object.deviceReferences()==refs-1);
-        CHECK(p.submit.stats().restarts==1);
+        CHECK(p.submit.stats().restarts==2);
         fencemem[1]=3;
         CHECK(p.submit.wait(3,&ringclock,1000)==kIOReturnSuccess && p.submit.wait(2,&ringclock,1000)==kIOReturnSuccess);
         CHECK(p.submit.outstanding()==0);
-        /* A VM a hang made unusable submits nothing more. */
-        p.vm.noteHang(true);
-        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnNotPermitted);
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==4);
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==5);
+        const uint32_t fault[]={2,0x800004,0,0};
+        CHECK(p.submit.recover(restart,nullptr,&ringclock,&result,fault)==kIOReturnSuccess);
+        CHECK(restarted==4 && result.fence==4 && result.replayed==1 && p.submit.outstanding()==1);
+        CHECK(native_adreno_hang_job[0]==4 && native_adreno_hang_job[3]==1 && native_adreno_hang_job[5]==0x800000 &&
+              native_adreno_hang_job[6]==p.handle && native_adreno_hang_job[7]==0x800004 && native_adreno_hang_job[8]==p.handle);
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==6);
+        CHECK(p.submit.recover(restart,nullptr,&ringclock,&result,nullptr,false)==kIOReturnSuccess);
+        CHECK(restarted==5 && result.fence==5 && result.replayed==1 && p.submit.outstanding()==1);
         /* A restart that fails leaves the submit object poisoned. */
         CHECK(p.submit.recover([](void *,NativeAdrenoRing *,uint32_t)->IOReturn {return kIOReturnIOError;},nullptr,&ringclock,&result)==kIOReturnIOError);
         CHECK(p.submit.poisoned());
     }
-    std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 unusable-VM refusal and 1 failed restart\n");
+    /* A process VM's failed cache maintenance quarantines its pages, not the ring. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoVm process;
+        process.keepStreamsOnFailure();
+        NativeAdrenoTablePages tables;
+        ArmSmmu4KLiveArena arena;
+        ArmSmmu4KLiveState state{};
+        ArmSmmu4KLiveVisibility visibility;
+        CHECK(NativeAdrenoPrepareSmmuMemory(&tables,32,40,0x800000,65536,0,16,&arena,&state,&visibility)==kIOReturnSuccess);
+        ArmSmmu4KContextConfig config=context;
+        config.lower=&arena.config;config.lower_tables=&state.tables;config.asid=2;config.ttbr0_switched=1;
+        state.detached=1;state.context_offset=CB;
+        NativeAdrenoVmRegion lower={&tables,&arena,&state};
+        CHECK(process.attach(&smmuio,&config,&streams,&lower,nullptr,32,1000)==kIOReturnSuccess);
+        NativeAdrenoMemory bad;
+        CHECK(bad.allocate(8192,40,false,8192)==kIOReturnSuccess);
+        uint64_t handle=0;
+        CHECK(process.map(&bad,0,0x802000,3,0,2,&handle)==kIOReturnSuccess);
+        p.object.declareSharedContext();
+        uint64_t shared=0;
+        CHECK(process.map(&p.object,0,0x804000,3,0,2,&shared)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer broken{handle,0x802000,4096}, healthy{p.handle,0x800000,4096};
+        uint32_t fence=0;
+        CHECK(p.submit.submit(&process,&broken,1,1,&fence,&ringclock)==kIOReturnSuccess && fence==1);
+        CHECK(p.submit.submit(&healthy,1,0,&fence)==kIOReturnSuccess && fence==2);
+        fixture.cache_fail_call=fixture.cache_calls+1;
+        CHECK(process.publishMapped()==kIOReturnIOError && process.poisoned() && bad.quarantined());
+        fixture.cache_fail_call=0;
+        CHECK(!p.object.quarantined() && p.object.deviceReferences()==3);
+        NativeAdrenoRecovery result{};
+        auto restart=[](void *,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {return ring->restart(completed);};
+        CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess && result.replayed==2);
+        CHECK(std::find(ringmem,ringmem+cp.regs[0x0807],0x70108000u)!=ringmem+cp.regs[0x0807]);  // CP_NOP
+        CHECK(std::find(ringmem,ringmem+cp.regs[0x0807],0x802000u)==ringmem+cp.regs[0x0807]);  // No failed VM IB
+        const auto refs=bad.deviceReferences();
+        CHECK(refs==2);
+        fencemem[1]=2;
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && !p.submit.poisoned());
+        CHECK(bad.quarantined() && bad.deviceReferences()==refs && p.submit.outstanding()==0);
+        CHECK(p.submit.submit(&healthy,1,0,&fence)==kIOReturnSuccess && fence==3);
+        fixture.cache_fail_call=fixture.cache_calls+1;
+        CHECK(p.vm.publishMapped()==kIOReturnIOError && p.vm.poisoned() && p.object.quarantined());
+        fixture.cache_fail_call=0;
+        CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnIOError && p.submit.poisoned());
+    }
+    /* Slow head-of-ring job telemetry: a stall is recorded when the next fence's first timed-out wait closes it; under 16 ms is not;
+     * the record names the pacing row, IBs and both lower-bound times; wait results and the stall stages are unchanged; the ring wraps. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitPacingRows(pacing_fixture);
+        NativeAdrenoSubmitBuffer one{p.handle,0x800000,4096},two[2]={{p.handle,0x800000,1024},{p.handle,0x801000,512}};
+        /* The stall tracker is file-static and every Path restarts at fence 1 (the kernel's fences only grow): a filler fence makes A's
+         * first timed-out wait a real change of head whatever the blocks above left behind; the counts are taken after it. */
+        uint32_t filler=0,a=0,b=0,c=0;
+        clock_us=500;
+        CHECK(p.submit.submit(&p.vm,&one,1,0,&filler,&ringclock,nullptr)==kIOReturnSuccess && filler==1);
+        CHECK(p.submit.wait(filler,&ringclock,0)==kIOReturnTimeout);
+        fencemem[1]=filler;CHECK(p.submit.wait(filler,&ringclock,0)==kIOReturnSuccess);
+        clock_us=1000;
+        CHECK(p.submit.submit(&p.vm,&one,1,0,&a,&ringclock,&pacing_fixture[2])==kIOReturnSuccess && a==2);
+        clock_us=3000;CHECK(p.submit.wait(a,&ringclock,0)==kIOReturnTimeout);   /* first timed-out wait: A is the head */
+        const uint32_t base=native_adreno_slow_job_count;
+        uint32_t row2[4],none[4];
+        std::memcpy(row2,(const void *)native_adreno_slow_client[2],sizeof row2);std::memcpy(none,(const void *)native_adreno_slow_client[8],sizeof none);
+        clock_us=30000;CHECK(p.submit.wait(a,&ringclock,0)==kIOReturnTimeout);  /* 27 ms at the head, nudged at 5 ms */
+        fencemem[1]=a;CHECK(p.submit.wait(a,&ringclock,0)==kIOReturnSuccess);
+        CHECK(native_adreno_slow_job_count==base);   /* not closed until the next fence's timed-out wait */
+        CHECK(p.submit.submit(&p.vm,two,2,0,&b,&ringclock,nullptr)==kIOReturnSuccess && b==3);
+        clock_us=31000;CHECK(p.submit.wait(b,&ringclock,0)==kIOReturnTimeout);
+        CHECK(native_adreno_slow_job_count==base+1);
+        {
+            const volatile NativeAdrenoSlowJob &r=native_adreno_slow_job[base%NativeAdrenoSlowJobs];
+            CHECK(r.fence==a && r.client==2 && r.ibs==1 && r.ib_dwords==1024 && r.head_ms==27 && r.submit_ms==29 && r.stage==0x80);
+        }
+        CHECK(native_adreno_slow_client[2][0]==row2[0]+1 && native_adreno_slow_client[2][1]==row2[1] &&
+              native_adreno_slow_client[2][2]==row2[2]+1 && native_adreno_slow_client[2][3]==row2[3]+27);
+        /* B leaves after 4 ms: counted by native_adreno_fence_pending as before, not recorded here. */
+        clock_us=35000;CHECK(p.submit.wait(b,&ringclock,0)==kIOReturnTimeout);
+        fencemem[1]=b;CHECK(p.submit.wait(b,&ringclock,0)==kIOReturnSuccess);
+        CHECK(p.submit.submit(&p.vm,&one,1,0,&c,&ringclock,&pacing_fixture[2])==kIOReturnSuccess && c==4);
+        clock_us=36000;CHECK(p.submit.wait(c,&ringclock,0)==kIOReturnTimeout);
+        CHECK(native_adreno_slow_job_count==base+1);
+        /* C stays 70 ms: the 50 ms stage still runs (unchanged), and the record says so. No pacing row on the next job: row 8. */
+        const uint32_t kicks=native_adreno_unstick[0];
+        clock_us=106000;CHECK(p.submit.wait(c,&ringclock,0)==kIOReturnTimeout);
+        CHECK(native_adreno_unstick[0]==kicks+1);
+        fencemem[1]=c;CHECK(p.submit.wait(c,&ringclock,0)==kIOReturnSuccess);
+        uint32_t f=0;
+        CHECK(p.submit.submit(&p.vm,two,2,0,&f,&ringclock,nullptr)==kIOReturnSuccess && f==5);
+        clock_us=107000;CHECK(p.submit.wait(f,&ringclock,0)==kIOReturnTimeout);
+        CHECK(native_adreno_slow_job_count==base+2);
+        {
+            const volatile NativeAdrenoSlowJob &r=native_adreno_slow_job[(base+1)%NativeAdrenoSlowJobs];
+            CHECK(r.fence==c && r.client==2 && r.head_ms==70 && r.submit_ms==71 && r.stage==(1|0x80));
+        }
+        CHECK(native_adreno_slow_client[2][1]==row2[1]+1 && native_adreno_slow_client[2][2]==row2[2]+2);
+        /* Twenty more 20 ms jobs without a pacing row: the newest sixteen are kept, the count keeps going, row 8 counts all. */
+        for(unsigned k=0;k<20;++k) {
+            const uint32_t head=f;
+            clock_us+=20000;CHECK(p.submit.wait(head,&ringclock,0)==kIOReturnTimeout);
+            fencemem[1]=head;CHECK(p.submit.wait(head,&ringclock,0)==kIOReturnSuccess);
+            CHECK(p.submit.submit(&p.vm,two,2,0,&f,&ringclock,nullptr)==kIOReturnSuccess && f==head+1);
+            clock_us+=1000;CHECK(p.submit.wait(f,&ringclock,0)==kIOReturnTimeout);
+        }
+        CHECK(native_adreno_slow_job_count==base+22);
+        CHECK(native_adreno_slow_client[8][0]==none[0]+20 && native_adreno_slow_client[8][2]==none[2]);
+        {
+            const volatile NativeAdrenoSlowJob &r=native_adreno_slow_job[(base+21)%NativeAdrenoSlowJobs];
+            CHECK(r.fence==f-1 && r.client==0xff && r.ibs==2 && r.ib_dwords==384 && r.head_ms==20);
+        }
+        /* A submission without a clock records no submit time. */
+        fencemem[1]=f;CHECK(p.submit.wait(f,&ringclock,0)==kIOReturnSuccess);
+        uint32_t g=0,h=0;
+        CHECK(p.submit.submit(&p.vm,&one,1,0,&g,nullptr,&pacing_fixture[1])==kIOReturnSuccess);
+        clock_us+=1000;CHECK(p.submit.wait(g,&ringclock,0)==kIOReturnTimeout);
+        clock_us+=17000;CHECK(p.submit.wait(g,&ringclock,0)==kIOReturnTimeout);
+        fencemem[1]=g;CHECK(p.submit.wait(g,&ringclock,0)==kIOReturnSuccess);
+        CHECK(p.submit.submit(&p.vm,&one,1,0,&h,&ringclock,nullptr)==kIOReturnSuccess);
+        clock_us+=1000;CHECK(p.submit.wait(h,&ringclock,0)==kIOReturnTimeout);
+        {
+            const volatile NativeAdrenoSlowJob &r=native_adreno_slow_job[(base+22)%NativeAdrenoSlowJobs];
+            CHECK(native_adreno_slow_job_count==base+23 && r.fence==g && r.client==1 && r.head_ms==17 && r.submit_ms==0);
+        }
+        fencemem[1]=h;CHECK(p.submit.wait(h,&ringclock,0)==kIOReturnSuccess);
+        CHECK(p.submit.outstanding()==0 && !p.submit.poisoned() && p.submit.detach()==kIOReturnSuccess);
+    }
+    /* Mode 1: a submission from another process VM while earlier work runs (a GPU hang) answers busy after a short wait, writes
+     * nothing and keeps no reference; once the work is done the same submission switches the table and runs. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoVm process;
+        process.keepStreamsOnFailure();
+        NativeAdrenoTablePages tables;
+        ArmSmmu4KLiveArena arena;
+        ArmSmmu4KLiveState state{};
+        ArmSmmu4KLiveVisibility visibility;
+        CHECK(NativeAdrenoPrepareSmmuMemory(&tables,32,40,0x800000,65536,0,16,&arena,&state,&visibility)==kIOReturnSuccess);
+        ArmSmmu4KContextConfig config=context;
+        config.lower=&arena.config;config.lower_tables=&state.tables;config.asid=2;config.ttbr0_switched=1;
+        state.detached=1;state.context_offset=CB;
+        NativeAdrenoVmRegion lower={&tables,&arena,&state};
+        CHECK(process.attach(&smmuio,&config,&streams,&lower,nullptr,32,1000)==kIOReturnSuccess);
+        NativeAdrenoMemory other;
+        CHECK(other.allocate(8192,40,false,8192)==kIOReturnSuccess);
+        uint64_t handle=0;
+        CHECK(process.map(&other,0,0x802000,3,0,2,&handle)==kIOReturnSuccess);
+        static struct {unsigned writes;uint64_t ttbr0;} tw;tw={};
+        auto write=[](void *,uint64_t ttbr0)->IOReturn {++tw.writes;tw.ttbr0=ttbr0;return kIOReturnSuccess;};
+        CHECK(p.submit.setTableSwitching(1,write,nullptr)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer mine{p.handle,0x800000,4096},theirs{handle,0x802000,4096};
+        uint32_t a=0,b=0;
+        CHECK(p.submit.submit(&mine,1,0,&a)==kIOReturnSuccess && a==1);   /* the default VM's job, still running */
+        const uint32_t wptr=cp.regs[0x0807];const auto refs=other.deviceReferences();
+        const uint64_t began=clock_us;
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnBusy && b==0);
+        CHECK(clock_us-began>=NativeAdrenoSubmitSwitchWaitUs && clock_us-began<NativeAdrenoSubmitSwitchWaitUs+5000);   /* not 2 s */
+        CHECK(cp.regs[0x0807]==wptr && tw.writes==0 && other.deviceReferences()==refs && p.submit.outstanding()==1 && !p.submit.poisoned());
+        /* Busy again while it still runs; then it finishes and the retry switches and submits. */
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnBusy);
+        fencemem[1]=a;
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnSuccess && b==2);
+        CHECK(tw.writes==1 && tw.ttbr0==process.ttbr0() && cp.regs[0x0807]!=wptr && other.deviceReferences()==refs+1);
+        fencemem[1]=b;
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && other.deviceReferences()==refs);
+        CHECK(p.submit.forgetVm(&process,&ringclock,1000)==kIOReturnSuccess && tw.writes==2 && tw.ttbr0==p.vm.ttbr0());
+    }
+    std::printf("PASS: submit, hang replay, failed restart, and poisoned process VM isolation\n");
+    std::printf("PASS: slow head-of-ring job telemetry\n");
+    std::printf("PASS: mode-1 table switch answers busy instead of failing a submission\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched). */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool){return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
+bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *,size_t){return false;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
 {return spans && count && reset?kIOReturnSuccess:kIOReturnBadArgument;}
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)

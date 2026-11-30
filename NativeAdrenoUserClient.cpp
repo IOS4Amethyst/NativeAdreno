@@ -463,7 +463,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     ring_->useContext(context_);
     vm_->setOwner(context_);
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,
-        queue_base_+request->queue,&fence,clock);
+        queue_base_+request->queue,&fence,clock,pacing_);
     vm_->setOwner(0);
     if(status)return status;
     native_adreno_submit_stats[fence&255]=request->reserved;
