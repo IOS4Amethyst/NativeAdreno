@@ -34,6 +34,8 @@ struct NativeAdrenoSubmitStats {
     size_t references_held,references_retired,peak_jobs;
 };
 struct NativeAdrenoPacing;
+/* How long a submission waits under the lock for a mode-1 table switch before it answers kIOReturnBusy (NativeAdrenoSubmit::submit). */
+constexpr uint32_t NativeAdrenoSubmitSwitchWaitUs=50000;
 /* The pacing rows a job's pacing pointer may point into (eight), for the slow-job record's row number; unset: rows are not named. */
 void NativeAdrenoSubmitPacingRows(const NativeAdrenoPacing *rows);
 /* Kernel-side execbuf: turns validated indirect buffers into one ring
@@ -79,7 +81,8 @@ class NativeAdrenoSubmit final {
     NativeAdrenoVm *table_vm_=nullptr;
     void *table_cookie_=nullptr;
     IOReturn (*write_table_)(void *,uint64_t ttbr0)=nullptr;
-    IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *);
+    /* timeout_us bounds mode 1's wait for every earlier job (kIOReturnTimeout when it runs out). */
+    IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *,uint32_t timeout_us=2000000);
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitStats stats_{};
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock);   /* the CP's state for a fence that stopped advancing (native_adreno_stall) */

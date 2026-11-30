@@ -425,8 +425,49 @@ int main()
         fencemem[1]=h;CHECK(p.submit.wait(h,&ringclock,0)==kIOReturnSuccess);
         CHECK(p.submit.outstanding()==0 && !p.submit.poisoned() && p.submit.detach()==kIOReturnSuccess);
     }
+    /* Mode 1: a submission from another process VM while earlier work runs (a GPU hang) answers busy after a short wait, writes
+     * nothing and keeps no reference; once the work is done the same submission switches the table and runs. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoVm process;
+        process.keepStreamsOnFailure();
+        NativeAdrenoTablePages tables;
+        ArmSmmu4KLiveArena arena;
+        ArmSmmu4KLiveState state{};
+        ArmSmmu4KLiveVisibility visibility;
+        CHECK(NativeAdrenoPrepareSmmuMemory(&tables,32,40,0x800000,65536,0,16,&arena,&state,&visibility)==kIOReturnSuccess);
+        ArmSmmu4KContextConfig config=context;
+        config.lower=&arena.config;config.lower_tables=&state.tables;config.asid=2;config.ttbr0_switched=1;
+        state.detached=1;state.context_offset=CB;
+        NativeAdrenoVmRegion lower={&tables,&arena,&state};
+        CHECK(process.attach(&smmuio,&config,&streams,&lower,nullptr,32,1000)==kIOReturnSuccess);
+        NativeAdrenoMemory other;
+        CHECK(other.allocate(8192,40,false,8192)==kIOReturnSuccess);
+        uint64_t handle=0;
+        CHECK(process.map(&other,0,0x802000,3,0,2,&handle)==kIOReturnSuccess);
+        static struct {unsigned writes;uint64_t ttbr0;} tw;tw={};
+        auto write=[](void *,uint64_t ttbr0)->IOReturn {++tw.writes;tw.ttbr0=ttbr0;return kIOReturnSuccess;};
+        CHECK(p.submit.setTableSwitching(1,write,nullptr)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer mine{p.handle,0x800000,4096},theirs{handle,0x802000,4096};
+        uint32_t a=0,b=0;
+        CHECK(p.submit.submit(&mine,1,0,&a)==kIOReturnSuccess && a==1);   /* the default VM's job, still running */
+        const uint32_t wptr=cp.regs[0x0807];const auto refs=other.deviceReferences();
+        const uint64_t began=clock_us;
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnBusy && b==0);
+        CHECK(clock_us-began>=NativeAdrenoSubmitSwitchWaitUs && clock_us-began<NativeAdrenoSubmitSwitchWaitUs+5000);   /* not 2 s */
+        CHECK(cp.regs[0x0807]==wptr && tw.writes==0 && other.deviceReferences()==refs && p.submit.outstanding()==1 && !p.submit.poisoned());
+        /* Busy again while it still runs; then it finishes and the retry switches and submits. */
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnBusy);
+        fencemem[1]=a;
+        CHECK(p.submit.submit(&process,&theirs,1,1,&b,&ringclock)==kIOReturnSuccess && b==2);
+        CHECK(tw.writes==1 && tw.ttbr0==process.ttbr0() && cp.regs[0x0807]!=wptr && other.deviceReferences()==refs+1);
+        fencemem[1]=b;
+        CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && other.deviceReferences()==refs);
+        CHECK(p.submit.forgetVm(&process,&ringclock,1000)==kIOReturnSuccess && tw.writes==2 && tw.ttbr0==p.vm.ttbr0());
+    }
     std::printf("PASS: submit, hang replay, failed restart, and poisoned process VM isolation\n");
     std::printf("PASS: slow head-of-ring job telemetry\n");
+    std::printf("PASS: mode-1 table switch answers busy instead of failing a submission\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched). */

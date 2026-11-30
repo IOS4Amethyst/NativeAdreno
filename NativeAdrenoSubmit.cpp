@@ -139,12 +139,12 @@ IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(v
 /* Makes vm the table the GPU runs for the next submission. Mode 1: once every earlier job has finished, the CPU writes TTBR0 (the bank
  * caches translations per ASID, so the switch needs no TLB operation). Mode 2: the ring's next prologue carries the switch, which the CP
  * runs after every earlier submission. */
-IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)
+IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint32_t timeout_us)
 {
     if(!table_mode_ || vm==table_vm_)return kIOReturnSuccess;
     if(table_mode_==2) {ring_->useTable(vm->ttbr0());table_vm_=vm;return kIOReturnSuccess;}
     if(!clock)return kIOReturnBadArgument;
-    IOReturn status=waitAll(clock,2000000);
+    IOReturn status=waitAll(clock,timeout_us);
     if(status)return status;
     status=write_table_(table_cookie_,vm->ttbr0());
     if(status)return poison();
@@ -328,10 +328,15 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
-    status=useVm(vm,clock);
+    /* amethyst b59/b60: a mode-1 switch waited up to 2 s here for every other process's job, under the connection lock, which also
+     * held off the 500 ms hangcheck. During a GPU hang SpringBoard's submit ran that wait out, the timeout came back as a failed
+     * submission, and Turnip, which retries only kIOReturnBusy, declared its device lost. The UI then stayed frozen after the restart. A
+     * short wait answers busy instead: nothing has been written, the caller waits for its own work and submits again, and the lock
+     * is free for recovery in between. */
+    status=useVm(vm,clock,NativeAdrenoSubmitSwitchWaitUs);
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
-        return status;
+        return status==kIOReturnTimeout?kIOReturnBusy:status;
     }
     status=ring_->submitFramed(words,word_count,&value);
     if(status) {
