@@ -42,19 +42,21 @@ int NativeAdrenoTablePages::allocatePage(void *cookie,uint64_t *physical,volatil
         if(self->pages_)IODeleteData(self->pages_,Page,self->capacity_);
         self->pages_=made;self->capacity_=size;
     }
-    /* Cacheable (the walk is coherent, and the kit reads descriptors on every map and unmap: int-153), wired, one page. */
+    /* Cacheable (the walk is coherent, and the kit reads descriptors on every map and unmap: int-153), wired, one CPU page: the table is
+     * its first 4 KiB, and on a 16 KiB kernel the rest of the page stays unused rather than shared with other kernel memory. */
+    const size_t bytes=NativeAdrenoCpuPageBytes();
     IOBufferMemoryDescriptor *page=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|kIOMemoryPhysicallyContiguous,
-        4096,(self->limit_-1)&~UINT64_C(4095));
+        bytes,(self->limit_-1)&~uint64_t(bytes-1));
     if(!page) {native_adreno_table_pages[3]=native_adreno_table_pages[3]+1;return 1;}
     if(page->prepare()!=kIOReturnSuccess) {page->release();native_adreno_table_pages[3]=native_adreno_table_pages[3]+1;return 1;}
     IOByteCount length=0;
     const addr64_t at=page->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
     void *virt=page->getBytesNoCopy();
-    if(!at || (at&4095) || at>=self->limit_ || length<4096 || !virt || ((uintptr_t)virt&4095) || findPage(self,at)) {
+    if(!at || (at&(bytes-1)) || at>=self->limit_ || length<bytes || !virt || ((uintptr_t)virt&(bytes-1)) || self->overlaps(at,bytes)) {
         (void)page->complete();page->release();native_adreno_table_pages[3]=native_adreno_table_pages[3]+1;return 1;
     }
-    memset(virt,0,4096);
+    memset(virt,0,bytes);
     const size_t i=self->lowerBound(at);
     memmove(self->pages_+i+1,self->pages_+i,sizeof(Page)*(self->count_-i));
     self->pages_[i]={at,static_cast<volatile uint64_t *>(virt),page};++self->count_;
@@ -78,7 +80,9 @@ bool NativeAdrenoTablePages::overlaps(uint64_t physical,uint64_t bytes) const
 {
     if(!bytes || !count_ || physical>UINT64_MAX-bytes)return !!bytes && !!count_;
     /* The pages are sorted and disjoint: only the first one ending after physical can be the lowest that overlaps. */
-    const size_t i=lowerBound(physical>4095?physical-4095:0);
+    /* Each page is one CPU page long (allocatePage). */
+    const uint64_t below=NativeAdrenoCpuPageBytes()-1;
+    const size_t i=lowerBound(physical>below?physical-below:0);
     return i<count_ && pages_[i].physical<physical+bytes;
 }
 bool NativeAdrenoTablePages::contains(const volatile void *mapping) const

@@ -20,17 +20,21 @@ void NativeAdrenoNotePhase(unsigned phase,size_t bytes)
     __atomic_fetch_add(&native_adreno_maint_phase[phase&7][0],1,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_maint_phase[phase&7][1],(bytes+1023)>>10,__ATOMIC_RELAXED);
 }
+size_t NativeAdrenoCpuPageBytes() {return PAGE_SIZE;}
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans,size_t count)
 {
     if(!spans || !count)return false;
-    for(size_t i=0;i<count;++i)
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096) {
-            const uint64_t page=spans[i].physical+offset;
+    const uint64_t cpu=PAGE_SIZE;
+    for(size_t i=0;i<count;++i) {
+        if(!spans[i].bytes || spans[i].physical>UINT64_MAX-spans[i].bytes)return false;
+        /* The attribute is the CPU page's: one query for each CPU page the span touches. */
+        for(uint64_t page=spans[i].physical&~(cpu-1);page<spans[i].physical+spans[i].bytes;page+=cpu) {
             /* Outside the kernel's DRAM (device memory such as the firmware framebuffer): never cached. */
             if(page<gPhysBase || page-gPhysBase>=gPhysSize)continue;
             /* Write-combined, device, posted and real-time attributes all carry VM_MEM_NOT_CACHEABLE; write-through does not. */
-            if(!(pmap_cache_attributes((ppnum_t)(page>>12))&VM_MEM_NOT_CACHEABLE))return false;
+            if(!(pmap_cache_attributes((ppnum_t)(page>>PAGE_SHIFT))&VM_MEM_NOT_CACHEABLE))return false;
         }
+    }
     return true;
 }
 static void noteMaintenance(uint64_t began,size_t bytes)
@@ -43,7 +47,7 @@ static void noteMaintenance(uint64_t began,size_t bytes)
     while(ticks>longest && !__atomic_compare_exchange_n(&native_adreno_cache_stats[2],&longest,ticks,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
 }
 
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
 {
     if(!out)return kIOReturnBadArgument;
     *out={};
@@ -55,10 +59,7 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
     out->kernel_page_bytes=page_size;
     out->kernel_map_page_bytes=vm_map_page_size(kernel_map);
     enable_preemption();
-    bool native=PAGE_SIZE==4096 && out->kernel_page_bytes==4096 && out->kernel_map_page_bytes==4096 &&
-        ((out->tcr>>14)&3)==0 && ((out->tcr>>30)&3)==2 &&
-        (out->sctlr&1) && (out->ttbr1&UINT64_C(0x0000fffffffff000));
-    return native?kIOReturnSuccess:kIOReturnUnsupported;
+    return NativeAdrenoCpuGeometryMatches(*out,PAGE_SIZE)?kIOReturnSuccess:kIOReturnUnsupported;
 }
 static IOReturn maintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
@@ -136,36 +137,26 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
  * Before the pages go back to the VM they get the default attribute again. */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
 {
-    if(!spans || !count)return kIOReturnBadArgument;
     uint64_t pages=0;
-    for(size_t i=0;i<count;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
-        pages+=span.bytes/4096;
-    }
-    for(size_t i=0;i<count;++i)
-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096)
-            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>12),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    if(!NativeAdrenoCpuPagesValid(spans,count,PAGE_SIZE,gPhysBase,gPhysSize,&pages))return kIOReturnBadArgument;
+    NativeAdrenoEachCpuPage(spans,count,PAGE_SIZE,[&](uint64_t page) {
+        pmap_set_cache_attributes((ppnum_t)(page>>PAGE_SHIFT),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    });
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
 {
-    if(!spans || !count || !reset)return kIOReturnBadArgument;
+    uint64_t pages=0;
+    if(!reset || !NativeAdrenoCpuPagesValid(spans,count,PAGE_SIZE,gPhysBase,gPhysSize,&pages))return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
-    for(size_t i=0;i<count;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
-        for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
-            const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
-            /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
-             * dirtied reach DRAM before the GPU reads it. */
-            if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);++*reset;}
-        }
-    }
+    NativeAdrenoEachCpuPage(spans,count,PAGE_SIZE,[&](uint64_t page) {
+        const ppnum_t pn=(ppnum_t)(page>>PAGE_SHIFT);
+        /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
+         * dirtied reach DRAM before the GPU reads it. */
+        if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);++*reset;}
+    });
     __atomic_fetch_add(&native_adreno_reassert_ticks,mach_absolute_time()-began,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }

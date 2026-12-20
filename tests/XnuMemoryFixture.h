@@ -41,12 +41,15 @@ struct MemoryFixture {
     unsigned devices_live=0,device_ranges=0,maps_live=0,last_map_options=0;bool map_fail=false;   /* IODeviceMemory doubles */
     unsigned physical_calls=0;size_t physical_bytes=0;   /* NativeAdrenoMaintainPhysicalPages doubles */
     IOReturn cpu_status=kIOReturnSuccess;
+    size_t cpu_page_bytes=4096;   /* NativeAdrenoCpuPageBytes: 16384 stands for a 16 KiB kernel */
     SegmentMode mode=Contiguous;
     std::vector<IOBufferMemoryDescriptor *> live;
     std::vector<void *> metadata;
     std::vector<unsigned> cache_operations;
 };
 inline MemoryFixture fixture;
+/* The kernel's PAGE_SIZE (NativeAdrenoCpu.cpp is not built on the host). Weak, as every test links several users of this header. */
+__attribute__((weak)) size_t NativeAdrenoCpuPageBytes() {return fixture.cpu_page_bytes;}
 inline void *fixtureMetadata(size_t bytes) {
     if(fixture.metadata_fail)return nullptr;
     void *p=std::calloc(1,bytes);if(p)fixture.metadata.push_back(p);return p;
@@ -67,13 +70,14 @@ public:
     unsigned retains=1;
     /* Pageable memory with no task, as allocateSystem asks: no kernel mapping (getBytesNoCopy is null); raw stands for its pages. */
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
-        if(task || !(options&kIOMemoryMapperNone) || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
+        if(task || !(options&kIOMemoryMapperNone) || !(options&kIOMemoryPageable) || alignment!=fixture.cpu_page_bytes ||
+            bytes%fixture.cpu_page_bytes)std::abort();
         if(fixture.allocation_fail)return nullptr;
         if(fixture.allocation_fail_count) {--fixture.allocation_fail_count;return nullptr;}
         auto *d=new IOBufferMemoryDescriptor;
         d->bytes=bytes;d->mask=~UINT64_C(0);d->physical_base=fixture.next_physical;d->unmapped=true;
         fixture.next_physical+=2*bytes+0x10000;
-        if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
+        if(posix_memalign(&d->raw,fixture.cpu_page_bytes,bytes+4096))std::abort();
         std::memset(d->raw,0,bytes+4096);
         ++fixture.created;++fixture.pageable;if(options&kIOMapWriteCombineCache)++fixture.write_combined_entries;
         fixture.live.push_back(d);return d;
@@ -87,7 +91,7 @@ public:
         auto *d=new IOBufferMemoryDescriptor;
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
         fixture.next_physical+=2*bytes+0x10000;
-        if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
+        if(posix_memalign(&d->raw,fixture.cpu_page_bytes,bytes+4096))std::abort();
         std::memset(d->raw,0xa5,bytes+4096);++fixture.created;fixture.live.push_back(d);return d;
     }
     IOReturn prepare() {++fixture.prepared;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}

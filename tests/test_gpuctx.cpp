@@ -8,7 +8,7 @@
 #include <cstring>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 extern "C" {volatile uint32_t native_adreno_wc_enabled;}   /* NativeAdrenoUserClient.cpp's, not linked here */
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *state)
+IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *state)
 {CHECK(state);*state={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}

@@ -331,8 +331,10 @@ bool AGXDeviceUserClient::mount(bool kernel)
     /* The mailbox page and its poller serve the render server's connection only. */
     if(ok && server && row_==0) {
         if(!gMailbox) {
-            gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
-            if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,4096);}
+            /* One whole CPU page: the render server maps it, and on a 16 KiB kernel a smaller buffer would share its page with other
+             * kernel memory. The layout uses the first 4 KiB. */
+            gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,NativeAdrenoCpuPageBytes(),NativeAdrenoCpuPageBytes());
+            if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,NativeAdrenoCpuPageBytes());}
         }
         if(gMailboxWords) {
             memset(const_cast<uint32_t *>(gMailboxWords),0,4096);
@@ -478,8 +480,23 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
             IOAddressRange *ranges=IONewData(IOAddressRange,count);
             if(!ranges)status=kIOReturnNoMemory;
             else {
-                for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
-                IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,
+                /* A view maps whole CPU pages. The BO owns every CPU page its spans touch (NativeAdrenoCpuBacking), so each range is
+                 * widened to them; on a 4 KiB kernel nothing changes. Ranges that end up adjacent stay separate, as the spans were. */
+                const uint64_t cpu=NativeAdrenoCpuPageBytes();
+                size_t made=0;
+                for(size_t i=0;i<count;++i) {
+                    const auto &span=backing->spans()[i];
+                    const uint64_t first=span.physical&~(cpu-1),end=(span.physical+span.bytes+cpu-1)&~(cpu-1);
+                    /* The same CPU page as the last range's end: extend that range. */
+                    if(made && first>=ranges[made-1].address && first<ranges[made-1].address+ranges[made-1].length) {
+                        if(end>ranges[made-1].address+ranges[made-1].length)ranges[made-1].length=end-ranges[made-1].address;
+                        continue;
+                    }
+                    ranges[made++]={first,end-first};
+                }
+                /* Offset 0 of the view must be the BO's first byte: an owned BO starts on a CPU page. */
+                IOMemoryDescriptor *descriptor=(backing->spans()[0].physical&(cpu-1))?nullptr:
+                    IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)made,
                     static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64),nullptr);
                 IODeleteData(ranges,IOAddressRange,count);
                 if(!descriptor)status=kIOReturnNoMemory;
